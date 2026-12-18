@@ -79,7 +79,7 @@ DSH Host 插件。任务回合结束时（完成 / 目标阻塞）、工具请�
 - **队列分级**：`approval` / `question` / `blocked` 为高优先级，排在所有 `completed` 之前，永不因 `maxQueue` 丢弃；同级先来先播，正在播的卡片不打断。`completed` 为低优先级：若已有等待中的 `completed`，新来的不新增，而是计数 +1、正文合并为「{标题} 等 N 个会话已完成」（N=1 保持原文，英文对应 "and N other sessions"）。
 - **失败可见**：`notify.ps1` 失败写 stderr 并 exit 1；`index.js` 取退出码 + stderr 尾部（≤2KB）记 warn，同类告警 5 分钟内只记一条，并统计连续失败次数（成功一次清零）。
 - **免打扰**：`respectFullscreen=true` 时，`notify.ps1` 在焦点检测之后检测：前台窗口句柄为 0（锁屏 / UAC / 远程断开）、`SHQueryUserNotificationState` 非 5、或前台窗口覆盖整块显示器且无 `WS_CAPTION`（真全屏、排除任务栏自动隐藏的普通最大化窗口）——任一成立 exit 3 暂缓，不弹卡。`DSH_NOTIFY_FORCE=1` 同时绕过焦点与免打扰检测（测试用）。退出码 3：`completed` 直接丢弃；高优先级记首次入队时间，`deferRetryMs` 后按高优先级重播，超过 `deferMaxMs` 丢弃并 warn；处置后队列继续播其他卡片。
-- **会话标题**：缓存 `session/title` 事件的「会话 id → 标题」，卡片正文优先用标题（去掉 id 前缀），没有则回落「工作目录名」；调试模式下一次性打印 `session` 与 `session.header` 的键，若会话对象自带标题字段则优先使用。
+- **会话标题**：卡片正文优先用宿主标题服务 `ctx.sessionTitle.get(session)`（插件重载之前创建的会话也有标题；组合里没有该服务时跳过），其次用 `session/title` 事件的「会话 id → 标题」缓存，最后回落「工作目录名」。
 - **窗口识别**：焦点检测与点击聚焦均用 `appName`（进程名）；旧入参 `activateTitle` 保留兼容（有值则优先），已弃用。
 - 动画/悬停/关闭共用同一个 hashtable 状态（`$state`）。注意不要改回 `$script:` 标量——
   `.GetNewClosure()` 会给每个处理器各复制一份，timer 之间会看不到对方的修改（已踩过）。

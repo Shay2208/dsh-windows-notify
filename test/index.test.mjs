@@ -34,11 +34,11 @@ unlinkSync(generated)
 const results = []
 const expect = (name, cond, detail = '') => results.push(`${cond ? 'PASS' : 'FAIL'} ${name}${detail ? ' => ' + detail : ''}`)
 const liveNotifiers = []
-function makeCtx(cfg = {}) {
+function makeCtx(cfg = {}, get) {
   const handlers = {}; const warns = []
   const ctx = {
     on: (t, h) => { handlers[t] = h },
-    get: () => undefined,
+    get: get || (() => undefined),
     webServer: { getOrigin: () => 'http://127.0.0.1:1/' },
     connection: { authenticatedUrl: (base) => base + '#token' },
     logger: { warn: (m) => warns.push(m) },
@@ -169,6 +169,14 @@ const cards = () => { const out = globalThis.__cards.slice(); globalThis.__cards
     delete process.env.DSH_NODE_EXECUTABLE
     expect('detectAppName fallback to execPath', mod.detectAppName() === 'node', mod.detectAppName())
   } finally { if (old !== undefined) process.env.DSH_NODE_EXECUTABLE = old }
+}
+
+// 21) 宿主标题服务：重载插件之前创建的会话也能拿到标题
+{ disposeAll(); globalThis.__cards.length = 0
+  const { handlers } = makeCtx({}, (name) => (name === 'sessionTitle' ? { get: (s) => (s?.id === 'sess-100' ? '巡检员' : undefined) } : undefined))
+  ev(handlers, S(100), { type: 'turn/end', data: { reason: { kind: 'completed' } } }); await settle()
+  const c = globalThis.__cards[0]
+  expect('title service supplies titles for pre-existing sessions', c?.body === '巡检员 · 本轮已结束', c?.body)
 }
 
 disposeAll()

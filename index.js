@@ -135,7 +135,11 @@ function clip(text, limit) {
  * 会话可读标签：优先 session/title 缓存（或 session 自带标题字段），
  * 再回落「工作目录名」（无 id 前缀）。
  */
-function sessionLabel(session, titles, S) {
+function sessionLabel(session, titles, S, titleService) {
+  // 宿主标题服务：重载插件之前创建的会话也能读到最新标题（session/title 事件只在建会话时发一次）。
+  let current = ''
+  try { current = titleService?.get?.(session) } catch { /* 读不到就走后面的回落 */ }
+  if (typeof current === 'string' && current.trim()) return current.trim()
   const sid = String(session?.id ?? '')
   // 会话对象自带标题字段：调试时打印键，有则优先用。
   const header = session?.header
@@ -337,6 +341,8 @@ export function apply(ctx, config) {
   const S = STRINGS[resolveLanguage(cfg)]
   const warn = (text) => { ctx.logger?.warn?.(`[windows-notify] ${text}`) }
   const titles = new Map()
+  let titleService = null
+  try { titleService = ctx.get?.('sessionTitle') ?? null } catch { /* 组合里没有标题服务 */ }
   let debugDumped = false
   const debugDumpSession = (session) => {
     if (debugDumped || !existsSync(DEBUG_FLAG)) return
@@ -392,9 +398,9 @@ export function apply(ctx, config) {
     const own = started?.fromUser ?? true
     const subagent = header?.origin === 'subagent'
     const silent = (!own && cfg.onlyUserTurns) || (subagent && !cfg.includeSubagents)
-    debugLine(`turn/end session=${sessionLabel(session, titles, S)} kind=${kind} trigger=${started ? started.trigger : 'n/a'} own=${own} subagent=${subagent} silent=${silent} viaView=${viaView} viaAsk=${viaAsk}`)
+    debugLine(`turn/end session=${sessionLabel(session, titles, S, titleService)} kind=${kind} trigger=${started ? started.trigger : 'n/a'} own=${own} subagent=${subagent} silent=${silent} viaView=${viaView} viaAsk=${viaAsk}`)
     if (silent) return
-    const label = sessionLabel(session, titles, S)
+    const label = sessionLabel(session, titles, S, titleService)
     if (kind === 'completed' && cfg.completed) {
       if (viaView) {
         if (cfg.question) notify('question', S.needAnswer, S.answerViewBody(label), `${sid}:view`)
@@ -411,7 +417,7 @@ export function apply(ctx, config) {
       const agent = request?.agent
       const reason = typeof request?.reason === 'string' && request.reason ? `${S.reasonSep}${clip(request.reason, 70)}` : ''
       notify('approval', S.needConfirm,
-        S.confirmBody(sessionLabel(agent?.session, titles, S), request?.toolName ?? 'unknown', reason),
+        S.confirmBody(sessionLabel(agent?.session, titles, S, titleService), request?.toolName ?? 'unknown', reason),
         agent?.session?.id)
     }
     return await next()
@@ -424,7 +430,7 @@ export function apply(ctx, config) {
       const extra = request?.questions?.length > 1 ? S.questionsExtra(request.questions.length) : ''
       asked.add(String(agent?.session?.id ?? ''))
       notify('question', S.needAnswer,
-        S.answerBody(sessionLabel(agent?.session, titles, S), clip(first?.question ?? S.oneQuestion, 80), extra),
+        S.answerBody(sessionLabel(agent?.session, titles, S, titleService), clip(first?.question ?? S.oneQuestion, 80), extra),
         agent?.session?.id)
     }
     return await next()
