@@ -90,3 +90,22 @@ DSH Host 插件。任务回合结束时（完成 / 目标阻塞）、工具请�
   每个回合结束的触发源与提醒决策）。
 - 验证是否真的上屏：GDI 抓屏抓不到分层窗口，用 DXGI 桌面复制（工作区 `notify-preview\grab.py`，
   `uv run --no-project --with dxcam --with opencv-python-headless --with pillow python grab.py <png> x0,y0,x1,y1`）。
+
+## 兼容性与降级
+
+- 支持 DSH `^0.3.0-rc.4`（以运行版本为下限，含预发布后缀）；仅 Windows 11 实测。
+- 插件依赖 DSH 内部事件与标题服务：`agent/inbox/spliced`、`tool/ptc-dispatch-start`、`turn/end`、`approval/request`、`user-questions/request`，以及标题服务 `ctx.sessionTitle`。各自失效时的表现：
+  - 看不到入队事件（`agent/inbox/spliced`）时，回合按「用户发起」处理 —— 可能多提醒，不会少提醒；
+  - 识别不到等待回答的卡片（`tool/ptc-dispatch-start` 的 `await_reply`）时，退回「任务完成」；
+  - 没有标题服务（`ctx.sessionTitle`）时，正文显示工作目录名（仍可用 `session/title` 事件缓存）。
+- 改 `index.js` 后需在「设置 → 插件」中禁用再启用该插件才生效；`notify.ps1` 每次弹卡新起进程，改完即时生效。
+
+## 隐私
+
+- 提醒文案经 `%TEMP%\dsh-windows-notify\*.json` 传给本机 PowerShell 进程，文件内含本机 GUI 的启动令牌；该文件仅当前用户可读，卡片关闭后立即删除。
+- 全程不联网：卡片只在本机显示，点击仅把本机 DSH 窗口提到前台（窗口不存在时才用带令牌的本地 GUI 地址打开）。
+
+## 开发与测试
+
+- 语法检查：`node --check index.js`。
+- 回归测试：`node test/index.test.mjs` —— 29 个场景，桩掉子进程与 schemastery，不弹真卡片；测试加载器每次从 `..\index.js` 源码生成临时桩模块，永远跟着源码走，不再手工同步副本。

@@ -2,5 +2,5 @@
 # 想改行为就在这里加键（例如 timeoutMs: 12000）。
 - insert:
     - id: windows-notify
-      name: '@local/dsh-windows-notify'
+      name: 'dsh-windows-notify'
       config: {}

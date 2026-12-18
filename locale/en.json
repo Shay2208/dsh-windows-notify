@@ -1,6 +1,7 @@
 {
   "meta": {
-    "title": "Windows Corner Alerts",
-    "description": "Pops a native bottom-right card when a turn finishes, the goal blocks, or work waits on your approval; click to return to DSH."
+    "title": "Windows corner alerts",
+    "description": "Shows a native bottom-right Windows 11 card when a turn finishes, a goal blocks, a tool asks for approval, or a question waits for you; click it to bring DSH to the front. Enable or disable it in Settings → Plugins, and tune the timeout, sound, queue and language in the plugin's config there. Only turns you start are announced and no card appears while DSH is in the foreground (both on by default). Windows 11 only; cards appear about one second after a turn ends; during fullscreen, presentation or lock screen alerts are deferred. Alert text passes to a local PowerShell process through a per-user temp file and never leaves the machine.",
+    "detail": "docs/DETAIL.md"
   }
 }

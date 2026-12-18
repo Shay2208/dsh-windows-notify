@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="300" viewBox="0 0 640 300">
+  <rect width="640" height="300" fill="#1b1f24" rx="10"/>
+  <text x="32" y="44" fill="#c9d1d9" font-family="Microsoft YaHei, Segoe UI, sans-serif" font-size="18">右下角一张卡片，点击回到 DSH</text>
+  <g transform="translate(300,96)">
+    <rect x="0" y="0" width="300" height="150" rx="16" fill="#ffffff"/>
+    <rect x="16" y="20" width="44" height="44" rx="12" fill="#dff3e6"/>
+    <path d="M28 42 L36 50 L50 34" fill="none" stroke="#2ea043" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="74" y="34" fill="#6e7781" font-family="Microsoft YaHei, Segoe UI, sans-serif" font-size="12">DeepSeek Harness</text>
+    <text x="284" y="34" fill="#6e7781" font-family="Microsoft YaHei, Segoe UI, sans-serif" font-size="12" text-anchor="end">10:30</text>
+    <text x="74" y="70" fill="#1f2328" font-family="Microsoft YaHei, Segoe UI, sans-serif" font-size="17" font-weight="bold">任务完成</text>
+    <text x="74" y="100" fill="#57606a" font-family="Microsoft YaHei, Segoe UI, sans-serif" font-size="14">demo · 本轮已结束</text>
+    <text x="74" y="122" fill="#57606a" font-family="Microsoft YaHei, Segoe UI, sans-serif" font-size="14">点击卡片把 DSH 提到前台</text>
+  </g>
+</svg>

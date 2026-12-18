@@ -1,24 +1,42 @@
 {
-  "name": "@local/dsh-windows-notify",
-  "description": "Windows 右下角提醒：任务完成、阻塞或需要人确认时弹本机卡片，点击回到 DSH GUI。",
+  "name": "dsh-windows-notify",
+  "description": "Windows 11 corner notifications for DeepSeek Harness: shows a native bottom-right card when a turn finishes, a goal blocks, or a tool asks for approval; click it to return to DSH.",
   "version": "0.1.0",
   "icon": "icon.svg",
   "type": "module",
   "main": "index.js",
+  "author": "Shay2208",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Shay2208/dsh-windows-notify.git"
+  },
+  "bugs": "https://github.com/Shay2208/dsh-windows-notify/issues",
+  "homepage": "https://github.com/Shay2208/dsh-windows-notify#readme",
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "windows",
+    "notification",
+    "toast",
+    "notify"
+  ],
   "exports": {
     ".": "./index.js",
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
   },
   "dsh": {
     "engines": {
-      "dsh": ">=0.2.2-rc.1"
+      "dsh": "^0.3.0-rc.4"
     },
     "bundle": {
       "patch": "./cordis.patch.yml"
     }
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh": ">=0.2.2-rc.1"
+    "@deepseek-ai/dsh": "^0.3.0-rc.4"
   },
   "dependencies": {
     "@deepseek-ai/schemastery": "^3.19.0"
@@ -27,9 +45,11 @@
     "index.js",
     "notify.ps1",
     "cordis.patch.yml",
-    "locale",
+    "locale/*.json",
+    "docs",
     "icon.svg",
-    "README.md"
-  ],
-  "license": "MIT"
+    "README.md",
+    "README.en.md",
+    "LICENSE"
+  ]
 }
