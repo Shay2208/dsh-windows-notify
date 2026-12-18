@@ -93,6 +93,7 @@ const STRINGS = {
     oneQuestion: '有一个问题在等你回答',
     questionsExtra: (n) => ` 等 ${n} 个问题`,
     mergedDone: (title, n) => `${title} 等 ${n} 个会话已完成`,
+    reasonSep: '：',
     dsh: 'DSH',
   },
   en: {
@@ -106,6 +107,7 @@ const STRINGS = {
     oneQuestion: 'A question is waiting for you',
     questionsExtra: (n) => ` (${n} questions)`,
     mergedDone: (title, n) => `${title} and ${n} other sessions completed`,
+    reasonSep: ': ',
     dsh: 'DSH',
   },
 }
@@ -121,7 +123,7 @@ function resolveLanguage(cfg) {
 export function detectAppName() {
   const exe = process.env.DSH_NODE_EXECUTABLE
   const src = (exe && String(exe).toLowerCase().endsWith('.exe')) ? exe : process.execPath
-  return basename(String(src)).replace(/.[^.]*$/, '')
+  return basename(String(src)).replace(/\.[^.]+$/, '')
 }
 
 function clip(text, limit) {
@@ -170,6 +172,7 @@ function createNotifier(ctx, cfg, warn, S, debugDumpSession) {
   let disposed = false
   let failStreak = 0
   let lastWarnAt = 0
+  let retryTimer = null
   const appName = cfg.appName || detectAppName()
 
   /** 运行 PowerShell，拿到退出码与 stderr 末尾（最多 2KB）。 */
@@ -234,27 +237,44 @@ function createNotifier(ctx, cfg, warn, S, debugDumpSession) {
     }
   }
 
-  /** 暂缓处置：completed 丢弃；高优先级记首次入队时间，到期重播或超时丢弃。 */
+  /** 暂缓处置：completed 丢弃；高优先级记首次入队时间，到期重播，超过 deferMaxMs 丢弃。 */
   function deferCard(card, key) {
     if (!HIGH_PRIORITY.has(card.kind)) return // completed 直接丢弃
     const now = Date.now()
     let rec = deferred.get(key)
-    if (!rec) { rec = { card, first: card.enqueuedAt ?? now, next: now + cfg.deferRetryMs }; deferred.set(key, rec) }
-    else rec.card = card
+    if (!rec) { rec = { card, first: card.enqueuedAt ?? now, next: 0 }; deferred.set(key, rec) }
     if (now - rec.first >= cfg.deferMaxMs) {
       deferred.delete(key)
       warn(`defer expired for ${card.kind} after ${cfg.deferMaxMs}ms, dropped`)
+      return
     }
+    rec.card = card
+    rec.next = now + cfg.deferRetryMs
+    scheduleRetry()
   }
 
   function flushDeferred() {
     const now = Date.now()
     for (const [key, rec] of deferred) {
-      if (now >= rec.next) {
-        deferred.delete(key)
-        enqueue(rec.card, key, true) // 高优先级重新入队
+      if (now < rec.next) continue
+      deferred.delete(key)
+      if (now - rec.first >= cfg.deferMaxMs) {
+        warn(`defer expired for ${rec.card.kind} after ${cfg.deferMaxMs}ms, dropped`)
+        continue
       }
+      enqueue(rec.card, key, true) // 高优先级重新入队
     }
+    scheduleRetry()
+  }
+
+  /** 只保留一个定时器，按最近的到期时间排；没有别的卡片流过队列时，暂缓卡片也靠它重播。 */
+  function scheduleRetry() {
+    if (retryTimer || disposed || deferred.size === 0) return
+    const now = Date.now()
+    let wait = Infinity
+    for (const rec of deferred.values()) wait = Math.min(wait, Math.max(0, rec.next - now))
+    retryTimer = setTimeout(() => { retryTimer = null; flushDeferred() }, wait)
+    retryTimer.unref?.()
   }
 
   function enqueue(card, key, force = false) {
@@ -263,23 +283,20 @@ function createNotifier(ctx, cfg, warn, S, debugDumpSession) {
       const existing = pending.find((c) => c.kind === 'completed')
       if (existing) {
         existing.count = (existing.count ?? 1) + 1
-        existing.body = S.mergedDone(card.title, existing.count)
+        existing.body = S.mergedDone(card.label ?? existing.label ?? S.dsh, existing.count)
         return
       }
     }
-    if (pending.length >= cfg.maxQueue) {
-      if (HIGH_PRIORITY.has(card.kind)) {
-        // 高优先级永不丢：找最旧的 completed 让位；没有则插到所有 completed 前。
-        const idx = pending.findIndex((c) => c.kind === 'completed')
-        if (idx >= 0) pending.splice(idx, 0, card)
-        else pending.unshift(card)
-      } else {
-        pending.shift() // 低优先级满了丢最旧
-        pending.push(card)
-      }
-    } else {
-      pending.push(card)
+    const high = HIGH_PRIORITY.has(card.kind)
+    // 排队上限只约束低优先级：满了就让最旧的低优先级卡片让位；高优先级永不因上限丢弃。
+    if (!high && pending.length >= cfg.maxQueue) {
+      const oldestLow = pending.findIndex((c) => !HIGH_PRIORITY.has(c.kind))
+      if (oldestLow >= 0) pending.splice(oldestLow, 1)
     }
+    // 高优先级插在所有低优先级卡片之前；同级保持先来后到。
+    const firstLow = high ? pending.findIndex((c) => !HIGH_PRIORITY.has(c.kind)) : -1
+    if (firstLow >= 0) pending.splice(firstLow, 0, card)
+    else pending.push(card)
     void pump()
   }
 
@@ -288,12 +305,10 @@ function createNotifier(ctx, cfg, warn, S, debugDumpSession) {
     running = true
     try {
       while (!disposed && pending.length > 0) {
-        // 同级先来先播：高优先级永远排在低优先级前（入队时已保证顺序）。
+        // 入队时已保证：高优先级排在低优先级前，同级先来先播。
         const card = pending.shift()
-        const key = card.dedupeKey ?? card.kind
         const res = await show(card)
-        if (res === 'deferred') deferCard(card, key)
-        flushDeferred()
+        if (res === 'deferred' && !disposed) deferCard(card, card.dedupeKey ?? card.kind)
       }
     } finally {
       running = false
@@ -301,26 +316,24 @@ function createNotifier(ctx, cfg, warn, S, debugDumpSession) {
   }
 
   return {
-    push(kind, title, body, key) {
+    push(kind, title, body, key, label) {
       if (disposed || !cfg.enabled) return
       const dedupeKey = `${kind}:${key ?? ''}`
       const now = Date.now()
       const last = recent.get(dedupeKey)
       if (last !== undefined && now - last < DEDUPE_WINDOW_MS) return
       recent.set(dedupeKey, now)
-      enqueue({ kind, title, body, accent: ACCENT[kind] ?? ACCENT.question, dedupeKey, enqueuedAt: now }, key)
+      enqueue({ kind, title, body, label, accent: ACCENT[kind] ?? ACCENT.question, dedupeKey, enqueuedAt: now }, key)
     },
     /** 供测试注入结果/观察内部：暴露 deferred 与 failStreak。 */
     _debug: () => ({ pending: pending.slice(), deferred: [...deferred.entries()], failStreak, appName }),
-    dispose() { disposed = true; pending.length = 0; recent.clear(); deferred.clear() },
+    dispose() { disposed = true; clearTimeout(retryTimer); retryTimer = null; pending.length = 0; recent.clear(); deferred.clear() },
   }
 }
 
 export function apply(ctx, config) {
   if (process.platform !== 'win32') return
   const cfg = { ...DEFAULTS, ...(config ?? {}) }
-  cfg.deferRetryMs = Math.max(500, Number(cfg.deferRetryMs) || 500)
-  cfg.deferMaxMs = Math.max(5000, Number(cfg.deferMaxMs) || 5000)
   const S = STRINGS[resolveLanguage(cfg)]
   const warn = (text) => { ctx.logger?.warn?.(`[windows-notify] ${text}`) }
   const titles = new Map()
@@ -334,7 +347,7 @@ export function apply(ctx, config) {
   const notifier = createNotifier(ctx, cfg, warn, S, debugDumpSession)
 
   ctx.effect(() => () => notifier.dispose(), 'windows-notify: card queue')
-  const notify = (kind, title, body, key) => notifier.push(kind, title, body, key)
+  const notify = (kind, title, body, key, label) => notifier.push(kind, title, body, key, label)
 
   const asked = new Set()
   const askedByView = new Set()
@@ -379,14 +392,14 @@ export function apply(ctx, config) {
     const own = started?.fromUser ?? true
     const subagent = header?.origin === 'subagent'
     const silent = (!own && cfg.onlyUserTurns) || (subagent && !cfg.includeSubagents)
-    debugLine(`turn/end session=${sessionLabel(session, titles, S)} kind=${kind} own=${own} silent=${silent}`)
+    debugLine(`turn/end session=${sessionLabel(session, titles, S)} kind=${kind} trigger=${started ? started.trigger : 'n/a'} own=${own} subagent=${subagent} silent=${silent} viaView=${viaView} viaAsk=${viaAsk}`)
     if (silent) return
     const label = sessionLabel(session, titles, S)
     if (kind === 'completed' && cfg.completed) {
       if (viaView) {
         if (cfg.question) notify('question', S.needAnswer, S.answerViewBody(label), `${sid}:view`)
       } else if (!viaAsk) {
-        notify('completed', S.taskDone, S.taskDoneBody(label), session?.id)
+        notify('completed', S.taskDone, S.taskDoneBody(label), session?.id, label)
       }
     } else if (kind === 'blocked' && cfg.blocked) {
       notify('blocked', S.taskBlocked, S.taskBlockedBody(label), session?.id)
@@ -396,7 +409,7 @@ export function apply(ctx, config) {
   ctx.on('approval/request', async (request, next) => {
     if (cfg.approval) {
       const agent = request?.agent
-      const reason = typeof request?.reason === 'string' && request.reason ? `：${clip(request.reason, 70)}` : ''
+      const reason = typeof request?.reason === 'string' && request.reason ? `${S.reasonSep}${clip(request.reason, 70)}` : ''
       notify('approval', S.needConfirm,
         S.confirmBody(sessionLabel(agent?.session, titles, S), request?.toolName ?? 'unknown', reason),
         agent?.session?.id)

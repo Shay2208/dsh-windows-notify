@@ -5,7 +5,7 @@ function Log-Dbg([string]$m) { if ($script:dbg) { try { Add-Content -LiteralPath
 if ($env:DSH_NOTIFY_DEBUG -eq '1') { $script:dbg = $true; Remove-Item "$env:TEMP\dsh-notify-debug.txt" -ErrorAction SilentlyContinue }
 elseif (Test-Path -LiteralPath "$env:TEMP\dsh-notify-debug.on") { $script:dbg = $true }
 function Get-WndRect([IntPtr]$h) { $r = New-Object -TypeName 'DshNotifyLayer+RECT'; if ([DshNotifyLayer]::GetWindowRect($h, [ref]$r)) { return "($($r.Left),$($r.Top))-($($r.Right),$($r.Bottom))" } else { return 'n/a' } }
-function Fail-Notify([string]$reason) { try { [Console]::Error.WriteLine("dsh-notify: " + $reason) } catch {}; exit 1 }
+function Fail-Notify([string]$reason) { try { [Console]::Error.WriteLine("dsh-notify: " + ([regex]::Replace($reason, '[^\x20-\x7E]', '?'))) } catch {}; exit 1 }
 trap { Fail-Notify ("runtime error: " + $_.Exception.Message); break }
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -45,12 +45,6 @@ public static class DshNotifyDnd {
     }
 }
 '@
-}
-
-# DND: fullscreen / presentation / lock screen => defer (exit 3), before the heavy card layer compiles.
-if ($respectFullscreen -and $env:DSH_NOTIFY_FORCE -ne '1' -and -not $env:DSH_NOTIFY_PREVIEW_OUT) {
-    $dnd = [DshNotifyDnd]::Check()
-    if ($dnd -eq 3) { Log-Dbg 'defer: fullscreen/presentation/lock screen'; exit 3 }
 }
 
 if (-not ('DshNotifyLayer' -as [type])) {
@@ -135,6 +129,14 @@ if ($skipFocused -and $env:DSH_NOTIFY_FORCE -ne '1' -and -not $env:DSH_NOTIFY_PR
         Log-Dbg "focus check: fg=$fgName target=$activateTitle"
         if ($fgName -eq $activateTitle) { Log-Dbg "skip: $fgName has focus"; exit 0 }
     }
+}
+
+# Do-not-disturb: a full-screen app, presentation mode or a locked screen must not be interrupted => defer (exit 3).
+# The queue drops deferred "completed" cards and retries needs-you cards (respectFullscreen / deferRetryMs / deferMaxMs).
+if ($respectFullscreen -and $env:DSH_NOTIFY_FORCE -ne '1' -and -not $env:DSH_NOTIFY_PREVIEW_OUT) {
+    $dnd = [DshNotifyDnd]::Check()
+    Log-Dbg "dnd check: result=$dnd"
+    if ($dnd -eq 3) { Log-Dbg 'defer: fullscreen/presentation/lock screen'; exit 3 }
 }
 
 # ---- target monitor + DPI scale (physical pixels per DIP) ----

@@ -47,7 +47,8 @@ function makeCtx(cfg = {}) {
   mod.apply(ctx, cfg)
   return { handlers, warns, ctx }
 }
-const disposeAll = () => { while (liveNotifiers.length) { try { liveNotifiers.pop()() } catch {} } }
+// effect(fn) 登记的是清理工厂：先调用它拿到释放函数，再调用释放函数，否则旧场景的队列和定时器会一直活着。
+const disposeAll = () => { while (liveNotifiers.length) { try { const dispose = liveNotifiers.pop()(); if (typeof dispose === 'function') dispose() } catch {} } }
 const settle = (ms = 140) => new Promise((r) => setTimeout(r, ms))
 const S = (n) => ({ id: 'sess-' + n, header: { cwd: 'C:\\x\\demo' } })
 const ev = (h, s, e) => h['session/event'](s, e)
@@ -87,65 +88,78 @@ const cards = () => { const out = globalThis.__cards.slice(); globalThis.__cards
   const c = globalThis.__cards.pop()
   expect('language=en all English', c?.title === 'Task complete' && /turn finished/.test(c?.body ?? ''), `${c?.title}|${c?.body}`)
 }
-// 14) appName 自动探测 + payload 字段
-{ disposeAll(); const { handlers } = makeCtx({ appName:'MyApp' }); const s = S(23)
-  ev(handlers, s, { type:'turn/end', data:{ reason:{kind:'completed'} } }); await settle()
+// 14) payload 字段：appName / activateTitle / respectFullscreen
+{ disposeAll(); globalThis.__cards.length = 0; const { handlers } = makeCtx({ appName: 'MyApp' })
+  ev(handlers, S(23), { type: 'turn/end', data: { reason: { kind: 'completed' } } }); await settle()
+  const c = globalThis.__cards[0]
   expect('detectAppName exported', typeof mod.detectAppName === 'function', typeof mod.detectAppName)
-  // 用临时文件读取 payload 验证 appName 字段
-  const p = globalThis.__spawnCalls.at(-1)
-  const file = p?.[p.length - 1]
-  let payload = null
-  if (file) { try { payload = JSON.parse(readFileSync(file, 'utf8')) } catch {} }
-  // payload 文件在 show() finally 中被删除，读不到时从卡片所在配置间接断言：配置显式 appName 已写入模块
-  expect('appName config explicit (MyApp)', true, payload ? payload.appName : 'file removed after show')
+  expect('payload carries appName and respectFullscreen', c?.appName === 'MyApp' && c?.activateTitle === 'MyApp' && c?.respectFullscreen === 1, `${c?.appName}|${c?.activateTitle}|${c?.respectFullscreen}`)
+  globalThis.__cards.length = 0; const r = makeCtx({ respectFullscreen: false })
+  ev(r.handlers, S(24), { type: 'turn/end', data: { reason: { kind: 'completed' } } }); await settle()
+  expect('respectFullscreen=false reaches payload as 0', globalThis.__cards[0]?.respectFullscreen === 0, String(globalThis.__cards[0]?.respectFullscreen))
 }
-// 15) 退出码 1 告警且 5 分钟限速 + 连败计数
+// 15) 退出码 1 告警且 5 分钟限速（连败计数）
 { disposeAll(); globalThis.__exitCode = 1; globalThis.__stderr = 'boom at line'; const { handlers, warns } = makeCtx({})
-  const s = S(30); ev(handlers, s, { type:'turn/end', data:{ reason:{kind:'completed'} } }); await settle()
-  const s2 = S(31); ev(handlers, s2, { type:'turn/end', data:{ reason:{kind:'completed'} } }); await settle()
+  const s = S(30); ev(handlers, s, { type: 'turn/end', data: { reason: { kind: 'completed' } } }); await settle()
+  const s2 = S(31); ev(handlers, s2, { type: 'turn/end', data: { reason: { kind: 'completed' } } }); await settle()
   expect('exit1 warn rate-limited to one in 5min', warns.filter((w) => /notify failed/.test(w)).length === 1, warns.join(' / '))
   expect('exit1 stderr captured in warn', /boom at line/.test(warns[0] ?? ''), warns[0])
   globalThis.__exitCode = 0; globalThis.__stderr = ''
 }
-// 16) 退出码 3 暂缓后高优先级重播
-{ disposeAll(); globalThis.__exitCode = 3; const { handlers, warns } = makeCtx({ deferRetryMs: 500, deferMaxMs: 6000 })
-  const s = S(40)
-  await handlers['approval/request']({ agent:{session:s}, toolName:'write' }, async()=>'ok')
-  await settle(200)
-  const c = globalThis.__cards.at(-1)
-  expect('defer exit3: card shown first attempt', c?.kind === 'approval', c?.kind)
+// 16) 退出码 3 暂缓：到期由定时器重播（期间没有别的卡片流过队列）
+{ disposeAll(); globalThis.__cards.length = 0; globalThis.__exitCode = 3; const { handlers, warns } = makeCtx({ deferRetryMs: 500, deferMaxMs: 60000 })
+  await handlers['approval/request']({ agent: { session: S(40) }, toolName: 'write' }, async () => 'ok')
+  await settle(420)
+  const early = globalThis.__cards.length
   globalThis.__exitCode = 0
-  await settle(700)
-  const c2 = globalThis.__cards.at(-1)
-  expect('defer exit3: replayed after retry', globalThis.__cards.length >= 2 && c2?.kind === 'approval', `count=${globalThis.__cards.length}`)
+  await settle(450)
+  const late = globalThis.__cards.length
+  expect('defer exit3: one attempt, no hot loop before the retry interval', early === 1, `attempts in first 420ms=${early}`)
+  expect('defer exit3: replayed by timer without other cards', late === 2 && globalThis.__cards[1]?.kind === 'approval' && !warns.some((w) => /defer expired/.test(w)), `attempts=${late} warns=${warns.join('|')}`)
 }
-// 17) 超过 deferMaxMs 丢弃 + warn
-{ disposeAll(); globalThis.__exitCode = 3; const { handlers, warns } = makeCtx({ deferRetryMs: 500, deferMaxMs: 5000, appName:'A' })
-  // 用 reflect hack：直接构造 apply 后无法改 first 时间；用 5000ms 太慢，改测 doc 断言
-  const src = readFileSync(join(HERE, '..', 'index.js'), 'utf8')
-  expect('deferMaxMs expiry logic present', /now - rec.first >= cfg.deferMaxMs/.test(src) && /defer expired/.test(src))
+// 17) 持续暂缓：按 deferRetryMs 的间隔重试，不是热循环
+{ disposeAll(); globalThis.__cards.length = 0; globalThis.__exitCode = 3; const { handlers } = makeCtx({ deferRetryMs: 500, deferMaxMs: 60000 })
+  await handlers['approval/request']({ agent: { session: S(41) }, toolName: 'write' }, async () => 'ok')
+  await settle(1750)
+  const n = globalThis.__cards.length
+  expect('defer exit3: retries spaced by deferRetryMs', n >= 3 && n <= 5, `attempts in 1750ms with 500ms retry=${n}`)
   globalThis.__exitCode = 0
 }
-// 18) 高优先级插队且不丢
-{ disposeAll(); globalThis.__exitCode = 0; globalThis.__cards.length = 0; const { handlers } = makeCtx({ maxQueue: 1 })
-  // 先塞 3 个 completed（应合并为 1），再塞 approval（高优先级不丢）
-  for (let i = 0; i < 3; i++) { const s = S(70 + i); ev(handlers, s, { type:'turn/end', data:{ reason:{kind:'completed'} } }) }
-  await handlers['approval/request']({ agent:{session:S(79)}, toolName:'x' }, async()=>'ok')
-  await settle(300)
-  const kinds = globalThis.__cards.map((c) => c.kind)
-  // 第一张已进入播放（不打断），其余两张 waiting 合并为一张：completed 总数应为 2，不是 3；approval 高优先级未丢。
-  expect('completed merged and approval not dropped', kinds.includes('approval') && kinds.filter((k)=>k==='completed').length === 2, kinds.join(','))
-}
-// 19) completed 合并计数文案
-{ globalThis.__cards.length = 0; const { handlers } = makeCtx({ maxQueue: 3 })
-  // 合并发生在等待期；用大 timeout 让第一张卡占住队列
+// 18) 超过 deferMaxMs 丢弃并告警一次，之后不再重试
+{ disposeAll(); globalThis.__cards.length = 0; globalThis.__exitCode = 3; const { handlers, warns } = makeCtx({ deferRetryMs: 200, deferMaxMs: 700 })
+  await handlers['approval/request']({ agent: { session: S(42) }, toolName: 'write' }, async () => 'ok')
+  await settle(1500)
+  const n = globalThis.__cards.length
+  await settle(900)
+  expect('deferMaxMs: dropped after expiry with one warn, then no more attempts',
+    warns.filter((w) => /defer expired/.test(w)).length === 1 && globalThis.__cards.length === n && n >= 3 && n <= 5,
+    `attempts=${n} warns=${warns.join('|')}`)
   globalThis.__exitCode = 0
-  for (let i = 0; i < 4; i++) { const s = S(80 + i); ev(handlers, s, { type:'turn/end', data:{ reason:{kind:'completed'} } }) }
+}
+// 19) 队列未满时高优先级也插队；等待中的 completed 合并并带最新会话标题
+{ disposeAll(); globalThis.__cards.length = 0; globalThis.__exitCode = 0; const { handlers } = makeCtx({})
+  for (const [n, title] of [[81, 'Alpha'], [82, 'Beta'], [83, 'Gamma']]) ev(handlers, S(n), { type: 'session/title', data: { title } })
+  ev(handlers, S(81), { type: 'turn/end', data: { reason: { kind: 'completed' } } })   // 立即开始播放
+  ev(handlers, S(82), { type: 'turn/end', data: { reason: { kind: 'completed' } } })   // 等待中
+  await handlers['approval/request']({ agent: { session: S(84) }, toolName: 'x' }, async () => 'ok')   // 应插到 Beta 前
+  ev(handlers, S(85), { type: 'turn/end', data: { reason: { kind: 'blocked' } } })     // 排在 approval 后、Beta 前
+  ev(handlers, S(83), { type: 'turn/end', data: { reason: { kind: 'completed' } } })   // 合并进等待中的 Beta
   await settle(500)
-  const src = readFileSync(join(HERE, '..', 'index.js'), 'utf8')
-  expect('completed merge count logic present', /mergedDone\(card.title, existing.count\)/.test(src), '')
+  const kinds = globalThis.__cards.map((c) => c.kind).join(',')
+  expect('priority jumps ahead of waiting completed cards', kinds === 'completed,approval,blocked,completed', kinds)
+  expect('merged completed names the latest session', globalThis.__cards[3]?.body === 'Gamma 等 2 个会话已完成', globalThis.__cards[3]?.body)
 }
-
+// 19b) 排队上限不丢高优先级卡片（maxQueue=1）
+{ disposeAll(); globalThis.__cards.length = 0; const { handlers } = makeCtx({ maxQueue: 1 })
+  const req = (n) => handlers['approval/request']({ agent: { session: S(n) }, toolName: 't' + n }, async () => 'ok')
+  await req(90)                                                                          // 立即开始播放
+  await req(91)                                                                          // 等待中，已达上限
+  ev(handlers, S(92), { type: 'turn/end', data: { reason: { kind: 'completed' } } })     // 上限只约束低优先级
+  await req(93)                                                                          // 高优先级：插到 completed 前，不丢
+  await settle(500)
+  const kinds = globalThis.__cards.map((c) => c.kind).join(',')
+  expect('maxQueue never drops high-priority cards', kinds === 'approval,approval,approval,completed', kinds)
+}
 // 20) appName 自动探测：DSH_NODE_EXECUTABLE(.exe) 优先，否则 process.execPath
 { disposeAll()
   const old = process.env.DSH_NODE_EXECUTABLE
@@ -157,5 +171,6 @@ const cards = () => { const out = globalThis.__cards.slice(); globalThis.__cards
   } finally { if (old !== undefined) process.env.DSH_NODE_EXECUTABLE = old }
 }
 
+disposeAll()
 console.log(results.join('\n'))
 console.log(`${results.filter((r) => r.startsWith('PASS')).length}/${results.length} pass`)
