@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Windows corner alert">
+  <rect width="128" height="128" rx="28" fill="#1B1B1F"/>
+  <rect x="20" y="24" width="88" height="48" rx="10" fill="#26262D" stroke="#3FB950" stroke-width="3"/>
+  <path d="M64 34c-6.6 0-10.5 4.6-10.5 10.8v6.2l-3.5 5.2h28l-3.5-5.2v-6.2C74.5 38.6 70.6 34 64 34z" fill="#3FB950"/>
+  <rect x="60.5" y="58" width="7" height="4" rx="2" fill="#3FB950"/>
+  <rect x="32" y="84" width="50" height="6" rx="3" fill="#6B6B78"/>
+  <rect x="32" y="96" width="34" height="6" rx="3" fill="#4A4A55"/>
+  <circle cx="98" cy="90" r="11" fill="#F85149"/>
+  <circle cx="98" cy="90" r="4" fill="#1B1B1F"/>
+</svg>

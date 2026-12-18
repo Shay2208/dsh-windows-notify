@@ -1,0 +1,6 @@
+# 把这个插件挂进 profile 时插入的行。config 留空即用 Config 里的默认值；
+# 想改行为就在这里加键（例如 timeoutMs: 12000）。
+- insert:
+    - id: windows-notify
+      name: '@local/dsh-windows-notify'
+      config: {}

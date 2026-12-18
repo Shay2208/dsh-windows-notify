@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Windows Corner Alerts",
+    "description": "Pops a native bottom-right card when a turn finishes, the goal blocks, or work waits on your approval; click to return to DSH."
+  }
+}
