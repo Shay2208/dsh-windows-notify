@@ -64,3 +64,7 @@ In DSH, open `Settings → Plugins`, choose add-by-repository, and enter `https:
 
 - `node --check index.js` for syntax.
 - `node test/index.test.mjs` — 29 scenarios, subprocesses and schemastery stubbed, no real card shown. The loader regenerates a stub module from `..\index.js` on every run, so tests always follow the source.
+
+## Disclaimer
+
+This is an unofficial community plugin, not affiliated with or endorsed by DeepSeek. DeepSeek Harness and DSH are names of their respective owners.

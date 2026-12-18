@@ -109,3 +109,7 @@ DSH Host 插件。任务回合结束时（完成 / 目标阻塞）、工具请�
 
 - 语法检查：`node --check index.js`。
 - 回归测试：`node test/index.test.mjs` —— 29 个场景，桩掉子进程与 schemastery，不弹真卡片；测试加载器每次从 `..\index.js` 源码生成临时桩模块，永远跟着源码走，不再手工同步副本。
+
+## 声明
+
+本插件是社区作品，与 DeepSeek 官方无关联，也未获其背书；「DeepSeek Harness」「DSH」是其各自权利人的名称。
