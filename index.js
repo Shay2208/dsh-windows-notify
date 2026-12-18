@@ -137,9 +137,11 @@ function clip(text, limit) {
  */
 function sessionLabel(session, titles, S, titleService) {
   // 宿主标题服务：重载插件之前创建的会话也能读到最新标题（session/title 事件只在建会话时发一次）。
-  let current = ''
+  let current
   try { current = titleService?.get?.(session) } catch { /* 读不到就走后面的回落 */ }
-  if (typeof current === 'string' && current.trim()) return current.trim()
+  // 服务返回的是标题快照对象（{ title, source, … }）；兼容直接返回字符串的实现。
+  const currentTitle = typeof current === 'string' ? current : current?.title
+  if (typeof currentTitle === 'string' && currentTitle.trim()) return currentTitle.trim()
   const sid = String(session?.id ?? '')
   // 会话对象自带标题字段：调试时打印键，有则优先用。
   const header = session?.header
@@ -398,7 +400,7 @@ export function apply(ctx, config) {
     const own = started?.fromUser ?? true
     const subagent = header?.origin === 'subagent'
     const silent = (!own && cfg.onlyUserTurns) || (subagent && !cfg.includeSubagents)
-    debugLine(`turn/end session=${sessionLabel(session, titles, S, titleService)} kind=${kind} trigger=${started ? started.trigger : 'n/a'} own=${own} subagent=${subagent} silent=${silent} viaView=${viaView} viaAsk=${viaAsk}`)
+    debugLine(`turn/end session=${sessionLabel(session, titles, S, titleService)} kind=${kind} trigger=${started ? started.trigger : 'n/a'} own=${own} subagent=${subagent} silent=${silent} viaView=${viaView} viaAsk=${viaAsk} titleService=${titleService ? 'y' : 'n'}`)
     if (silent) return
     const label = sessionLabel(session, titles, S, titleService)
     if (kind === 'completed' && cfg.completed) {

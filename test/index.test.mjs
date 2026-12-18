@@ -173,7 +173,7 @@ const cards = () => { const out = globalThis.__cards.slice(); globalThis.__cards
 
 // 21) 宿主标题服务：重载插件之前创建的会话也能拿到标题
 { disposeAll(); globalThis.__cards.length = 0
-  const { handlers } = makeCtx({}, (name) => (name === 'sessionTitle' ? { get: (s) => (s?.id === 'sess-100' ? '巡检员' : undefined) } : undefined))
+  const { handlers } = makeCtx({}, (name) => (name === 'sessionTitle' ? { get: (s) => (s?.id === 'sess-100' ? { title: '巡检员', source: { kind: 'user' } } : undefined) } : undefined))
   ev(handlers, S(100), { type: 'turn/end', data: { reason: { kind: 'completed' } } }); await settle()
   const c = globalThis.__cards[0]
   expect('title service supplies titles for pre-existing sessions', c?.body === '巡检员 · 本轮已结束', c?.body)
