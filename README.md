@@ -38,9 +38,12 @@ DSH Host 插件。任务回合结束时（完成 / 目标阻塞）、工具请�
 | `onlyUserTurns` | `true` | 回合结束只为「用户发起的回合」提醒；Bot 之间的发言/回报、定时任务、后台作业回叫静默 |
 | `skipWhenFocused` | `true` | DSH 窗口在前台时不弹卡片（用户正在看） |
 | `completed` / `blocked` / `approval` / `question` | `true` | 分类型开关 |
-| `maxQueue` | `3` | 同屏排队上限，超出丢弃最旧 |
-
-## 实现要点
+| `maxQueue` | `3` | 同屏排队上限；只约束 `completed`（低优先级），超出丢弃最旧；高优先级永不丢 |
+| `language` | `auto` | 文案语言：`auto` 跟随系统 locale（`zh*` 中文、其余英文），也可 `zh` / `en` |
+| `appName` | `''`（自动） | 卡片抬头与焦点进程的进程名；空时取 `DSH_NODE_EXECUTABLE`（须 `.exe`）文件名，否则 `process.execPath` 文件名（去扩展名） |
+| `respectFullscreen` | `true` | 全屏 / 演示 / 锁屏时不弹卡（退出码 3 暂缓），见下 |
+| `deferRetryMs` | `30000`（最小 500） | 暂缓后重播间隔 |
+| `deferMaxMs` | `1800000`（最小 5000） | 从首次入队起超过此时长仍未显示则丢弃并记一条 warn |
 
 ## 实现要点
 
@@ -69,9 +72,15 @@ DSH Host 插件。任务回合结束时（完成 / 目标阻塞）、工具请�
   `handoff`（同一段对话换新部分）/ `secret`（用户刚填完安全卡片）算用户发起；其余 `bot` 角色
   （`post` 群聊发言、`report` 委派回报、`reply` Bot 回复 Bot、`room`/`continue`/`kickoff`）、`schedule`、
   `tool-jobs` 以及子代理会话的回合结束一律静默。「需要你确认 / 需要你回答」不受触发源限制。
-- **DSH 在前台时不弹**：`notify.ps1` 启动后查前台窗口所属进程，等于 `activateTitle`（`DeepSeek Harness`）
+- **DSH 在前台时不弹**：`notify.ps1` 启动后查前台窗口所属进程，等于 `appName`（进程名）
   即静默退出；测试用 `DSH_NOTIFY_FORCE=1` 绕过。
+- **已知限制**：`language=en` 只切换插件文案（标题/正文），`notify.ps1` 卡片渲染的字体 `Segoe UI` 与时间格式仍按系统区域；`activateTitle` 为弃用兼容入参，新部署请用 `appName`。
 - 串行队列：同一时刻只有一张卡片；相同会话同一类事件 10 秒内去重。
+- **队列分级**：`approval` / `question` / `blocked` 为高优先级，排在所有 `completed` 之前，永不因 `maxQueue` 丢弃；同级先来先播，正在播的卡片不打断。`completed` 为低优先级：若已有等待中的 `completed`，新来的不新增，而是计数 +1、正文合并为「{标题} 等 N 个会话已完成」（N=1 保持原文，英文对应 "and N other sessions"）。
+- **失败可见**：`notify.ps1` 失败写 stderr 并 exit 1；`index.js` 取退出码 + stderr 尾部（≤2KB）记 warn，同类告警 5 分钟内只记一条，并统计连续失败次数（成功一次清零）。
+- **免打扰**：`respectFullscreen=true` 时，`notify.ps1` 在编译卡片层之前检测：前台窗口句柄为 0（锁屏 / UAC / 远程断开）、`SHQueryUserNotificationState` 非 5、或前台窗口覆盖整块显示器且无 `WS_CAPTION`（真全屏、排除任务栏自动隐藏的普通最大化窗口）——任一成立 exit 3 暂缓，不弹卡。`DSH_NOTIFY_FORCE=1` 同时绕过焦点与免打扰检测（测试用）。退出码 3：`completed` 直接丢弃；高优先级记首次入队时间，`deferRetryMs` 后按高优先级重播，超过 `deferMaxMs` 丢弃并 warn；处置后队列继续播其他卡片。
+- **会话标题**：缓存 `session/title` 事件的「会话 id → 标题」，卡片正文优先用标题（去掉 id 前缀），没有则回落「工作目录名」；调试模式下一次性打印 `session` 与 `session.header` 的键，若会话对象自带标题字段则优先使用。
+- **窗口识别**：焦点检测与点击聚焦均用 `appName`（进程名）；旧入参 `activateTitle` 保留兼容（有值则优先），已弃用。
 - 动画/悬停/关闭共用同一个 hashtable 状态（`$state`）。注意不要改回 `$script:` 标量——
   `.GetNewClosure()` 会给每个处理器各复制一份，timer 之间会看不到对方的修改（已踩过）。
 - 预览：`DSH_NOTIFY_PREVIEW_OUT=<png>` 导出卡片图（不含系统圆角/投影）；`DSH_NOTIFY_PREVIEW_DARK=1|0`

@@ -25,13 +25,15 @@ const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
 const SCRIPT_PATH = join(PLUGIN_DIR, 'notify.ps1')
 const PAYLOAD_ROOT = join(tmpdir(), 'dsh-windows-notify')
 const POWERSHELL = 'powershell.exe'
-/** 桌面窗口对这些事件的进程名；用于点击卡片时把窗口提到前台。 */
-const WINDOW_TITLE = 'DeepSeek Harness'
 const DEDUPE_WINDOW_MS = 10_000
 const DEBUG_FLAG = join(tmpdir(), 'dsh-notify-debug.on')
 const DEBUG_LOG = join(tmpdir(), 'dsh-notify-debug.txt')
+/** 高优先级：永不因排队上限丢弃；退出码 3 暂缓后按高优先级重播。 */
+const HIGH_PRIORITY = new Set(['approval', 'question', 'blocked'])
+/** 弹卡失败告警限速窗口。 */
+const WARN_THROTTLE_MS = 5 * 60_000
 
-/** 调试：存在 %TEMP%\dsh-notify-debug.on 时，把每个回合的提醒决策追加到 dsh-notify-debug.txt（与 notify.ps1 共用）。 */
+/** 调试：存在 %TEMP%\dsh-notify-debug.on 时，把每个回合的提醒决策追加到 dsh-notify-debug.txt。 */
 function debugLine(text) {
   try {
     if (!existsSync(DEBUG_FLAG)) return
@@ -43,82 +45,114 @@ export const name = 'windows-notify'
 export const inject = ['webServer', 'connection']
 
 export const Config = z.object({
-  /** 总开关。 */
   enabled: z.boolean().default(true),
-  /** 卡片停留时长（毫秒）；悬停会自动暂停倒计时。 */
   timeoutMs: z.natural().min(1200).default(30000),
-  /** 弹卡片时是否播放系统提示音。 */
   sound: z.boolean().default(false),
-  /** 是否也为子代理会话提醒；默认关闭，避免子代理刷屏。 */
   includeSubagents: z.boolean().default(false),
-  /** 只为「用户发起的回合」提醒：Bot 之间的委派回报/群聊发言、定时任务、后台作业回叫一律静默。 */
   onlyUserTurns: z.boolean().default(true),
-  /** DSH 窗口本身在前台时不弹卡片（用户正在看）。 */
   skipWhenFocused: z.boolean().default(true),
-  /** 回合正常结束时的提醒。 */
   completed: z.boolean().default(true),
-  /** 回合因目标阻塞而结束时的提醒。 */
   blocked: z.boolean().default(true),
-  /** 工具请求批准（approval/request）时的提醒。 */
   approval: z.boolean().default(true),
-  /** ask_user_question 等待回答时的提醒。 */
   question: z.boolean().default(true),
-  /** 同屏排队上限；超出时丢弃最旧的一条。 */
   maxQueue: z.natural().min(1).default(3),
+  /** 文案语言：auto 跟随系统 locale（zh* 用中文，其余英文）。 */
+  language: z.string().default('auto'),
+  /** 卡片抬头/焦点进程名；默认空 = 自动探测（见 detectAppName）。 */
+  appName: z.string().default(''),
+  /** 全屏/演示/锁屏不打断；退出码 3 暂缓。 */
+  respectFullscreen: z.boolean().default(true),
+  /** 暂缓后重播间隔。 */
+  deferRetryMs: z.natural().min(500).default(30000),
+  /** 从首次入队起超过此时长仍未显示则丢弃。 */
+  deferMaxMs: z.natural().min(5000).default(1800000),
 })
 
 const DEFAULTS = {
-  enabled: true,
-  timeoutMs: 30000,
-  sound: false,
-  includeSubagents: false,
-  onlyUserTurns: true,
-  skipWhenFocused: true,
-  completed: true,
-  blocked: true,
-  approval: true,
-  question: true,
-  maxQueue: 3,
+  enabled: true, timeoutMs: 30000, sound: false, includeSubagents: false,
+  onlyUserTurns: true, skipWhenFocused: true, completed: true, blocked: true,
+  approval: true, question: true, maxQueue: 3,
+  language: 'auto', appName: '', respectFullscreen: true,
+  deferRetryMs: 30000, deferMaxMs: 1800000,
 }
 
 const ACCENT = {
-  completed: '#3FB950',
-  blocked: '#D29922',
-  approval: '#D29922',
-  question: '#2F81F7',
+  completed: '#3FB950', blocked: '#D29922', approval: '#D29922', question: '#2F81F7',
 }
 
-/** 单行、限长，防止一段超长文本把卡片撑破。 */
+// ---- 文案：zh / en 两套，标题与正文全部走它 ----
+const STRINGS = {
+  zh: {
+    taskDone: '任务完成', taskDoneBody: (label) => `${label} · 本轮已结束`,
+    taskBlocked: '任务阻塞', taskBlockedBody: (label) => `${label} · 目标被阻塞，需要你处理`,
+    needConfirm: '需要你确认',
+    confirmBody: (label, tool, reason) => `${label} · 工具 ${tool} 请求批准${reason}`,
+    needAnswer: '需要你回答',
+    answerViewBody: (label) => `${label} · 对话里有卡片等你回答`,
+    answerBody: (label, q, extra) => `${label} · ${q}${extra}`,
+    oneQuestion: '有一个问题在等你回答',
+    questionsExtra: (n) => ` 等 ${n} 个问题`,
+    mergedDone: (title, n) => `${title} 等 ${n} 个会话已完成`,
+    dsh: 'DSH',
+  },
+  en: {
+    taskDone: 'Task complete', taskDoneBody: (label) => `${label} · turn finished`,
+    taskBlocked: 'Task blocked', taskBlockedBody: (label) => `${label} · goal blocked, needs your action`,
+    needConfirm: 'Approval needed',
+    confirmBody: (label, tool, reason) => `${label} · tool ${tool} requests approval${reason}`,
+    needAnswer: 'Your answer needed',
+    answerViewBody: (label) => `${label} · a card is waiting for your answer`,
+    answerBody: (label, q, extra) => `${label} · ${q}${extra}`,
+    oneQuestion: 'A question is waiting for you',
+    questionsExtra: (n) => ` (${n} questions)`,
+    mergedDone: (title, n) => `${title} and ${n} other sessions completed`,
+    dsh: 'DSH',
+  },
+}
+
+function resolveLanguage(cfg) {
+  if (cfg.language === 'zh' || cfg.language === 'en') return cfg.language
+  let locale = ''
+  try { locale = new Intl.DateTimeFormat().resolvedOptions().locale ?? '' } catch { /* 空 */ }
+  return String(locale).toLowerCase().startsWith('zh') ? 'zh' : 'en'
+}
+
+/** 独立函数：探测桌面窗口的进程名（去扩展名）。 */
+export function detectAppName() {
+  const exe = process.env.DSH_NODE_EXECUTABLE
+  const src = (exe && String(exe).toLowerCase().endsWith('.exe')) ? exe : process.execPath
+  return basename(String(src)).replace(/.[^.]*$/, '')
+}
+
 function clip(text, limit) {
   const flat = String(text ?? '').replace(/\s+/g, ' ').trim()
   return flat.length > limit ? `${flat.slice(0, limit - 1)}…` : flat
 }
 
-// 卡片配色随系统主题；Win11 规格见 notify.ps1。
-
-/** 会话的可读短标识：工作目录名 + 会话 id 前缀。 */
-function sessionLabel(session) {
-  const cwd = session?.header?.cwd
-  const project = typeof cwd === 'string' && cwd ? basename(cwd) : 'DSH'
-  const rawId = String(session?.id ?? '')
-  const short = rawId.replace(/[^0-9a-zA-Z]/g, '').slice(0, 6)
-  return short ? `${project} · ${short}` : project
+/**
+ * 会话可读标签：优先 session/title 缓存（或 session 自带标题字段），
+ * 再回落「工作目录名」（无 id 前缀）。
+ */
+function sessionLabel(session, titles, S) {
+  const sid = String(session?.id ?? '')
+  // 会话对象自带标题字段：调试时打印键，有则优先用。
+  const header = session?.header
+  const embedded = header?.title ?? header?.name ?? session?.title ?? session?.name
+  if (typeof embedded === 'string' && embedded.trim()) return embedded.trim()
+  const title = titles?.get(sid)
+  if (title) return title
+  const cwd = header?.cwd
+  const project = typeof cwd === 'string' && cwd ? basename(cwd) : (S?.dsh ?? 'DSH')
+  return project
 }
 
-/**
- * 当前进程的 GUI 入口。
- *
- * `webApp.getAdvertisedUrl()` 是配置过的公开根，缺省回落到监听地址；
- * `connection.authenticatedUrl()` 补上本次进程的 launch token —— 少了这个
- * 参数浏览器只会拿到 401。
- */
 function guiUrl(ctx, warn) {
   try {
     const advertised = ctx.get('webApp')?.getAdvertisedUrl?.()
     const base = typeof advertised === 'string' && advertised ? advertised : ctx.webServer.getOrigin()
     return ctx.connection.authenticatedUrl(base)
   } catch (error) {
-    warn(`无法生成 GUI 地址：${message(error)}`)
+    warn(`GUI URL error: ${message(error)}`)
     return ''
   }
 }
@@ -127,13 +161,18 @@ function message(error) {
   return error instanceof Error ? error.message : String(error)
 }
 
-/** 串行播放：同一时刻只留一张卡片，避免右下角叠成一片。 */
-function createNotifier(ctx, cfg, warn) {
+/** 串行播放：高优先级插队、completed 合并；退出码 3 暂缓重播。 */
+function createNotifier(ctx, cfg, warn, S, debugDumpSession) {
   const pending = []
   const recent = new Map()
+  const deferred = new Map() // key -> { card, first, next }
   let running = false
   let disposed = false
+  let failStreak = 0
+  let lastWarnAt = 0
+  const appName = cfg.appName || detectAppName()
 
+  /** 运行 PowerShell，拿到退出码与 stderr 末尾（最多 2KB）。 */
   async function runScript(file) {
     return await new Promise((resolve) => {
       let child
@@ -141,46 +180,107 @@ function createNotifier(ctx, cfg, warn) {
         child = spawn(
           POWERSHELL,
           ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', SCRIPT_PATH, '-Config', file],
-          { windowsHide: true, stdio: 'ignore', detached: false },
+          { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'], detached: false },
         )
       } catch (error) {
-        warn(`无法启动 PowerShell：${message(error)}`)
-        resolve()
+        warn(`cannot start PowerShell: ${message(error)}`)
+        resolve({ code: -1, stderr: message(error) })
         return
       }
-      // 悬停会暂停倒计时，所以保护性超时给足余量，只兜住真正的卡死。
+      let err = ''
+      try { child.stderr?.on?.('data', (b) => { err = (err + String(b)).slice(-2048) }) } catch { /* 桩无 stderr */ }
       const guard = setTimeout(() => {
-        try { child.kill() } catch { /* 已经退出 */ }
-        resolve()
+        try { child.kill() } catch { /* 已退出 */ }
+        resolve({ code: -1, stderr: err.slice(-2048) })
       }, cfg.timeoutMs + 15_000)
-      const finish = () => { clearTimeout(guard); resolve() }
-      child.once('error', finish)
+      const finish = (code, sig) => {
+        clearTimeout(guard)
+        resolve({ code: typeof code === 'number' ? code : -1, stderr: err.slice(-2048) })
+      }
+      child.once('error', (e) => finish(-1, null))
       child.once('exit', finish)
     })
   }
 
   async function show(card) {
     const payload = {
-      title: card.title,
-      body: card.body,
-      accent: card.accent,
-      kind: card.kind,
-      millis: cfg.timeoutMs,
-      sound: cfg.sound,
-      skipWhenFocused: cfg.skipWhenFocused,
-      url: guiUrl(ctx, warn),
-      activateTitle: WINDOW_TITLE,
+      title: card.title, body: card.body, accent: card.accent, kind: card.kind,
+      millis: cfg.timeoutMs, sound: cfg.sound, skipWhenFocused: cfg.skipWhenFocused,
+      url: guiUrl(ctx, warn), appName, activateTitle: appName,
+      respectFullscreen: cfg.respectFullscreen ? 1 : 0,
     }
     const file = join(PAYLOAD_ROOT, `${randomUUID()}.json`)
     try {
       await mkdir(PAYLOAD_ROOT, { recursive: true })
       await writeFile(file, JSON.stringify(payload), 'utf8')
-      await runScript(file)
+      const res = await runScript(file)
+      if (res.code === 0) { failStreak = 0; return 'shown' }
+      if (res.code === 3) return 'deferred'
+      // 失败：限速告警 + 连续失败计数。
+      failStreak++
+      const now = Date.now()
+      if (now - lastWarnAt >= WARN_THROTTLE_MS) {
+        lastWarnAt = now
+        warn(`notify failed exit=${res.code} streak=${failStreak} stderr=${(res.stderr || '').slice(-200)}`)
+      }
+      return 'failed'
     } catch (error) {
-      warn(`弹出提醒失败：${message(error)}`)
+      failStreak++
+      const now = Date.now()
+      if (now - lastWarnAt >= WARN_THROTTLE_MS) { lastWarnAt = now; warn(`notify failed: ${message(error)}`) }
+      return 'failed'
     } finally {
       await rm(file, { force: true }).catch(() => {})
     }
+  }
+
+  /** 暂缓处置：completed 丢弃；高优先级记首次入队时间，到期重播或超时丢弃。 */
+  function deferCard(card, key) {
+    if (!HIGH_PRIORITY.has(card.kind)) return // completed 直接丢弃
+    const now = Date.now()
+    let rec = deferred.get(key)
+    if (!rec) { rec = { card, first: card.enqueuedAt ?? now, next: now + cfg.deferRetryMs }; deferred.set(key, rec) }
+    else rec.card = card
+    if (now - rec.first >= cfg.deferMaxMs) {
+      deferred.delete(key)
+      warn(`defer expired for ${card.kind} after ${cfg.deferMaxMs}ms, dropped`)
+    }
+  }
+
+  function flushDeferred() {
+    const now = Date.now()
+    for (const [key, rec] of deferred) {
+      if (now >= rec.next) {
+        deferred.delete(key)
+        enqueue(rec.card, key, true) // 高优先级重新入队
+      }
+    }
+  }
+
+  function enqueue(card, key, force = false) {
+    // completed 合并：等待中已有 completed → 计数 +1、正文合并，不新增。
+    if (card.kind === 'completed' && !force) {
+      const existing = pending.find((c) => c.kind === 'completed')
+      if (existing) {
+        existing.count = (existing.count ?? 1) + 1
+        existing.body = S.mergedDone(card.title, existing.count)
+        return
+      }
+    }
+    if (pending.length >= cfg.maxQueue) {
+      if (HIGH_PRIORITY.has(card.kind)) {
+        // 高优先级永不丢：找最旧的 completed 让位；没有则插到所有 completed 前。
+        const idx = pending.findIndex((c) => c.kind === 'completed')
+        if (idx >= 0) pending.splice(idx, 0, card)
+        else pending.unshift(card)
+      } else {
+        pending.shift() // 低优先级满了丢最旧
+        pending.push(card)
+      }
+    } else {
+      pending.push(card)
+    }
+    void pump()
   }
 
   async function pump() {
@@ -188,8 +288,12 @@ function createNotifier(ctx, cfg, warn) {
     running = true
     try {
       while (!disposed && pending.length > 0) {
+        // 同级先来先播：高优先级永远排在低优先级前（入队时已保证顺序）。
         const card = pending.shift()
-        await show(card)
+        const key = card.dedupeKey ?? card.kind
+        const res = await show(card)
+        if (res === 'deferred') deferCard(card, key)
+        flushDeferred()
       }
     } finally {
       running = false
@@ -197,10 +301,6 @@ function createNotifier(ctx, cfg, warn) {
   }
 
   return {
-    /**
-     * 排队一张卡片。`key` 相同且间隔很近的重复事件会被丢弃 —— 一次回合里
-     * 相同会话的同一类提醒没必要弹两遍。
-     */
     push(kind, title, body, key) {
       if (disposed || !cfg.enabled) return
       const dedupeKey = `${kind}:${key ?? ''}`
@@ -208,43 +308,36 @@ function createNotifier(ctx, cfg, warn) {
       const last = recent.get(dedupeKey)
       if (last !== undefined && now - last < DEDUPE_WINDOW_MS) return
       recent.set(dedupeKey, now)
-      if (pending.length >= cfg.maxQueue) pending.shift()
-      pending.push({ kind, title, body, accent: ACCENT[kind] ?? ACCENT.question })
-      void pump()
+      enqueue({ kind, title, body, accent: ACCENT[kind] ?? ACCENT.question, dedupeKey, enqueuedAt: now }, key)
     },
-    dispose() {
-      disposed = true
-      pending.length = 0
-      recent.clear()
-    },
+    /** 供测试注入结果/观察内部：暴露 deferred 与 failStreak。 */
+    _debug: () => ({ pending: pending.slice(), deferred: [...deferred.entries()], failStreak, appName }),
+    dispose() { disposed = true; pending.length = 0; recent.clear(); deferred.clear() },
   }
 }
 
-/**
- * @param ctx - Host 插件上下文。
- * @param config - 已校验的配置；手写 tree 调用时可能缺省。
- */
 export function apply(ctx, config) {
-  // 非 Windows 平台没有这些桌面 API，挂载即静默退出而不是报错。
   if (process.platform !== 'win32') return
-
   const cfg = { ...DEFAULTS, ...(config ?? {}) }
+  cfg.deferRetryMs = Math.max(500, Number(cfg.deferRetryMs) || 500)
+  cfg.deferMaxMs = Math.max(5000, Number(cfg.deferMaxMs) || 5000)
+  const S = STRINGS[resolveLanguage(cfg)]
   const warn = (text) => { ctx.logger?.warn?.(`[windows-notify] ${text}`) }
-  const notifier = createNotifier(ctx, cfg, warn)
+  const titles = new Map()
+  let debugDumped = false
+  const debugDumpSession = (session) => {
+    if (debugDumped || !existsSync(DEBUG_FLAG)) return
+    debugDumped = true
+    debugLine(`session keys=${Object.keys(session ?? {}).join(',')}`)
+    debugLine(`session.header keys=${Object.keys(session?.header ?? {}).join(',')}`)
+  }
+  const notifier = createNotifier(ctx, cfg, warn, S, debugDumpSession)
 
   ctx.effect(() => () => notifier.dispose(), 'windows-notify: card queue')
-
   const notify = (kind, title, body, key) => notifier.push(kind, title, body, key)
 
-  // 回合结束原因恒为 completed，即使它停在一张等用户回答的卡片上。按会话记下
-  // 「本回合提过问 / 发过等回答的 show_view」，回合结束时据此改弹「需要你回答」，
-  // 并避免 ask_user 已弹过提问卡之后紧接着再弹一张「任务完成」。
   const asked = new Set()
   const askedByView = new Set()
-
-  // 只提醒用户真正需要留意的回合：回合「由谁触发」取自下一条消息入队事件
-  // （agent/inbox/spliced → target=next-turn）。用户发消息 / 回答卡片 / 会话接力 /
-  // 刚填完安全卡片算用户发起；Bot 之间的发言与回报、定时任务、后台作业回叫不提醒。
   const userTurn = new Map()
   const triggerOf = (source) => (source?.kind === 'bot' ? `bot:${source.role ?? ''}` : String(source?.kind ?? ''))
   const isUserTrigger = (source) =>
@@ -254,6 +347,11 @@ export function apply(ctx, config) {
   ctx.on('session/event', (session, event) => {
     const type = event?.type
     const sid = String(session?.id ?? '')
+    if (type === 'session/title') {
+      const title = event.data?.title
+      if (sid && typeof title === 'string' && title.trim()) titles.set(sid, title.trim())
+      return
+    }
     if (type === 'turn/start') { asked.delete(sid); askedByView.delete(sid); return }
     if (type === 'agent/inbox/spliced' && event.data?.target === 'next-turn') {
       const inserted = Array.isArray(event.data.inserted) ? event.data.inserted : []
@@ -271,26 +369,27 @@ export function apply(ctx, config) {
     }
     if (type !== 'turn/end') return
     const header = session?.header
+    debugDumpSession(session)
     const reason = event.data?.reason
     const kind = reason?.kind
     const viaView = askedByView.delete(sid)
     const viaAsk = asked.delete(sid)
     const started = userTurn.get(sid)
     userTurn.delete(sid)
-    // 没看到入队事件（如会话首条消息）按用户发起处理。
     const own = started?.fromUser ?? true
     const subagent = header?.origin === 'subagent'
     const silent = (!own && cfg.onlyUserTurns) || (subagent && !cfg.includeSubagents)
-    debugLine(`turn/end session=${sessionLabel(session)} kind=${kind} trigger=${started ? started.trigger : 'n/a'} own=${own} subagent=${subagent} silent=${silent} viaView=${viaView} viaAsk=${viaAsk}`)
+    debugLine(`turn/end session=${sessionLabel(session, titles, S)} kind=${kind} own=${own} silent=${silent}`)
     if (silent) return
+    const label = sessionLabel(session, titles, S)
     if (kind === 'completed' && cfg.completed) {
       if (viaView) {
-        if (cfg.question) notify('question', '需要你回答', `${sessionLabel(session)} · 对话里有卡片等你回答`, `${sid}:view`)
+        if (cfg.question) notify('question', S.needAnswer, S.answerViewBody(label), `${sid}:view`)
       } else if (!viaAsk) {
-        notify('completed', '任务完成', `${sessionLabel(session)} · 本轮已结束`, session?.id)
+        notify('completed', S.taskDone, S.taskDoneBody(label), session?.id)
       }
     } else if (kind === 'blocked' && cfg.blocked) {
-      notify('blocked', '任务阻塞', `${sessionLabel(session)} · 目标被阻塞，需要你处理`, session?.id)
+      notify('blocked', S.taskBlocked, S.taskBlockedBody(label), session?.id)
     }
   }, { global: true })
 
@@ -298,12 +397,9 @@ export function apply(ctx, config) {
     if (cfg.approval) {
       const agent = request?.agent
       const reason = typeof request?.reason === 'string' && request.reason ? `：${clip(request.reason, 70)}` : ''
-      notify(
-        'approval',
-        '需要你确认',
-        `${sessionLabel(agent?.session)} · 工具 ${request?.toolName ?? 'unknown'} 请求批准${reason}`,
-        agent?.session?.id,
-      )
+      notify('approval', S.needConfirm,
+        S.confirmBody(sessionLabel(agent?.session, titles, S), request?.toolName ?? 'unknown', reason),
+        agent?.session?.id)
     }
     return await next()
   }, { global: true })
@@ -312,14 +408,11 @@ export function apply(ctx, config) {
     if (cfg.question) {
       const agent = request?.agent
       const first = request?.questions?.[0]
-      const extra = request?.questions?.length > 1 ? ` 等 ${request.questions.length} 个问题` : ''
+      const extra = request?.questions?.length > 1 ? S.questionsExtra(request.questions.length) : ''
       asked.add(String(agent?.session?.id ?? ''))
-      notify(
-        'question',
-        '需要你回答',
-        `${sessionLabel(agent?.session)} · ${clip(first?.question ?? '有一个问题在等你回答', 80)}${extra}`,
-        agent?.session?.id,
-      )
+      notify('question', S.needAnswer,
+        S.answerBody(sessionLabel(agent?.session, titles, S), clip(first?.question ?? S.oneQuestion, 80), extra),
+        agent?.session?.id)
     }
     return await next()
   }, { global: true })

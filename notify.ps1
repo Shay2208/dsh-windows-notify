@@ -1,12 +1,57 @@
-param([string]$Config = '', [string]$Kind = 'completed', [string]$Title = '', [string]$Body = '')
+﻿param([string]$Config = '', [string]$Kind = 'completed', [string]$Title = '', [string]$Body = '')
 $ErrorActionPreference = 'Stop'
 $script:dbg = $false
 function Log-Dbg([string]$m) { if ($script:dbg) { try { Add-Content -LiteralPath "$env:TEMP\dsh-notify-debug.txt" -Value ("{0:HH:mm:ss.fff} {1}" -f (Get-Date), $m) -Encoding UTF8 } catch {} } }
 if ($env:DSH_NOTIFY_DEBUG -eq '1') { $script:dbg = $true; Remove-Item "$env:TEMP\dsh-notify-debug.txt" -ErrorAction SilentlyContinue }
 elseif (Test-Path -LiteralPath "$env:TEMP\dsh-notify-debug.on") { $script:dbg = $true }
 function Get-WndRect([IntPtr]$h) { $r = New-Object -TypeName 'DshNotifyLayer+RECT'; if ([DshNotifyLayer]::GetWindowRect($h, [ref]$r)) { return "($($r.Left),$($r.Top))-($($r.Right),$($r.Bottom))" } else { return 'n/a' } }
+function Fail-Notify([string]$reason) { try { [Console]::Error.WriteLine("dsh-notify: " + $reason) } catch {}; exit 1 }
+trap { Fail-Notify ("runtime error: " + $_.Exception.Message); break }
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
+
+# ---- Do-not-disturb detection: compiled before the main card layer so it exits fast (exit 3 = defer) ----
+if (-not ('DshNotifyDnd' -as [type])) {
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class DshNotifyDnd {
+    [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+    [StructLayout(LayoutKind.Sequential)] public struct MONITORINFO { public int cbSize; public RECT rcMonitor; public RECT rcWork; public uint dwFlags; }
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+    [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+    [DllImport("user32.dll")] public static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
+    [DllImport("user32.dll")] public static extern bool GetMonitorInfo(IntPtr hMon, ref MONITORINFO mi);
+    [DllImport("shell32.dll")] public static extern int SHQueryUserNotificationState(out int pqns);
+    public enum Qns { QUNS_NOT_PRESENT = 1, QUNS_BUSY = 2, QUNS_RUNNING_D3D_FULL_SCREEN = 3, QUNS_PRESENTATION_MODE = 4, QUNS_ACCEPTS_NOTIFICATIONS = 5, QUNS_QUIET_TIME = 6, QUNS_APP = 7 }
+    // Returns: 0 = clear to show, 3 = defer (lock screen / fullscreen / presentation / DND).
+    public static int Check() {
+        IntPtr fg = GetForegroundWindow();
+        if (fg == IntPtr.Zero) return 3;
+        int qns = 0;
+        try { if (SHQueryUserNotificationState(out qns) == 0 && qns != 5) return 3; } catch { }
+        IntPtr mon = MonitorFromWindow(fg, 2);
+        if (mon == IntPtr.Zero) return 0;
+        MONITORINFO mi = new MONITORINFO(); mi.cbSize = Marshal.SizeOf(typeof(MONITORINFO));
+        if (!GetMonitorInfo(mon, ref mi)) return 0;
+        RECT wr; if (!GetWindowRect(fg, out wr)) return 0;
+        int style = GetWindowLong(fg, -16); // GWL_STYLE
+        bool caption = (style & unchecked((int)0x00C00000)) != 0; // WS_CAPTION
+        bool covers = Math.Abs(wr.Left - mi.rcMonitor.Left) <= 2 && Math.Abs(wr.Top - mi.rcMonitor.Top) <= 2 &&
+                      Math.Abs(wr.Right - mi.rcMonitor.Right) <= 2 && Math.Abs(wr.Bottom - mi.rcMonitor.Bottom) <= 2;
+        if (covers && !caption) return 3;
+        return 0;
+    }
+}
+'@
+}
+
+# DND: fullscreen / presentation / lock screen => defer (exit 3), before the heavy card layer compiles.
+if ($respectFullscreen -and $env:DSH_NOTIFY_FORCE -ne '1' -and -not $env:DSH_NOTIFY_PREVIEW_OUT) {
+    $dnd = [DshNotifyDnd]::Check()
+    if ($dnd -eq 3) { Log-Dbg 'defer: fullscreen/presentation/lock screen'; exit 3 }
+}
 
 if (-not ('DshNotifyLayer' -as [type])) {
 Add-Type -ReferencedAssemblies System.Windows.Forms.dll -TypeDefinition @'
@@ -71,10 +116,13 @@ if ($Config) {
     $Body = [string]$opt.body
     $millis = if ($opt.millis) { [int]$opt.millis } else { 8000 }
     $url = if ($opt.url) { [string]$opt.url } else { '' }
-    $activateTitle = if ($opt.activateTitle) { [string]$opt.activateTitle } else { 'DeepSeek Harness' }
+    # appName (process name) supersedes the deprecated activateTitle; keep old param for compatibility.
+    $appName = if ($opt.appName) { [string]$opt.appName } elseif ($opt.activateTitle) { [string]$opt.activateTitle } else { 'DeepSeek Harness' }
+    $activateTitle = $appName
     $playSound = [bool]$opt.sound
     $skipFocused = if ($null -ne $opt.skipWhenFocused) { [bool]$opt.skipWhenFocused } else { $true }
-} else { $millis = 8000; $url = ''; $activateTitle = 'DeepSeek Harness'; $playSound = $false; $skipFocused = $true }
+    $respectFullscreen = if ($null -ne $opt.respectFullscreen) { [int]$opt.respectFullscreen -eq 1 } else { $true }
+} else { $millis = 8000; $url = ''; $appName = 'DeepSeek Harness'; $activateTitle = $appName; $playSound = $false; $skipFocused = $true; $respectFullscreen = $true }
 
 # DSH itself in front => the user is already looking at it, so stay quiet. DSH_NOTIFY_FORCE=1 overrides (tests).
 if ($skipFocused -and $env:DSH_NOTIFY_FORCE -ne '1' -and -not $env:DSH_NOTIFY_PREVIEW_OUT) {
@@ -211,7 +259,7 @@ function Draw-CardBitmap {
     $hdrFont = New-Object System.Drawing.Font('Segoe UI', [float](12 * $k), [System.Drawing.FontStyle]::Regular, [System.Drawing.GraphicsUnit]::Pixel)
     $hdrBrush = New-Object System.Drawing.SolidBrush $faint
     $hdrRect = New-Object System.Drawing.RectangleF([float]$textX, [float]($pad + 10 * $k), [float]($textW - 50 * $k), [float](18 * $k))
-    $g.DrawString('DeepSeek Harness', $hdrFont, $hdrBrush, $hdrRect, $sfLeft)
+    $g.DrawString($appName, $hdrFont, $hdrBrush, $hdrRect, $sfLeft)
 
     $topRect = New-Object System.Drawing.RectangleF([float]$textX, [float]($pad + 10 * $k), [float]$textW, [float](18 * $k))
     if ($Hover) {
